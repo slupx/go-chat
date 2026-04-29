@@ -1,25 +1,55 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"log"
 	"net/http"
 
 	"github.com/gorilla/websocket"
 )
 
-type Connection struct {
+// Auth
+var auth = make(map[string]*Client)
+
+func GenerateToken(length int) string {
+	b := make([]byte, length)
+	if _, err := rand.Read(b); err != nil {
+		log.Println("error generating token:", err)
+		return ""
+	}
+	return hex.EncodeToString(b)
+}
+
+func Login(client *Client) {
+	token := GenerateToken(7)
+	auth[token] = client
+}
+
+func Logout(token string) {
+	if _, ok := auth[token]; !ok {
+		log.Println("no token")
+	}
+	delete(auth, token)
+}
+
+// Client
+type Client struct {
+	hub  *Hub
 	conn *websocket.Conn
 }
 
+// Hub
 type Hub struct {
-	messages chan Message
-	conns    map[*websocket.Conn]bool
+	messages chan []byte
+	clients  map[*Client]bool
 }
 
 func NewHub() *Hub {
 	return &Hub{
-		messages: make(chan Message, 126),
-		conns:    make(map[*websocket.Conn]bool),
+		messages: make(chan []byte, 126),
+		clients:  make(map[*Client]bool),
 	}
 }
 
@@ -27,49 +57,26 @@ func (h *Hub) Stop() {
 	close(h.messages)
 }
 
-func (h *Hub) Connect(conn *websocket.Conn) error {
-	h.conns[conn] = true
+func (h *Hub) Connect(client *Client) error {
+	h.clients[client] = true
 
-	// conn.Close()
-	// recieve and send messages
 	go func() {
-		// defer func() {
-		// 	h.conns[conn] = false
-		// 	conn.Close()
-		// }()
+		defer client.conn.Close()
 		for {
-			var msg Message
-			err := conn.ReadJSON(&msg)
+			_, msg, err := client.conn.ReadMessage()
 			if err != nil {
-				log.Println("couldn't get message:", err)
-				break
-			}
-
-			for _conn := range h.conns {
-				err = _conn.WriteJSON(msg)
-				if err != nil {
-					log.Println("error wrtiting message:", err)
+				if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
+					log.Printf("error: %v", err)
 					break
 				}
+			}
+			for _client := range h.clients {
+				_client.conn.WriteMessage(websocket.TextMessage, msg)
 			}
 		}
 	}()
 
 	return nil
-}
-
-func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
-	conn, err := upgrader.Upgrade(w, r, nil)
-	if err != nil {
-		log.Println("error upgrading:", err)
-	}
-
-	h.Connect(conn)
-}
-
-type Message struct {
-	Text     string `json:"text"`
-	Username string `json:"username"`
 }
 
 var upgrader = websocket.Upgrader{
@@ -78,28 +85,14 @@ var upgrader = websocket.Upgrader{
 	},
 }
 
-func wsHandler(w http.ResponseWriter, r *http.Request) {
+func (h *Hub) Serve(w http.ResponseWriter, r *http.Request) {
 	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		log.Println("error upgrading:", err)
-		return
 	}
-	defer conn.Close()
 
-	for {
-		_, msg, err := conn.ReadMessage()
-		if err != nil {
-			log.Println("couldn't get message:", err)
-			break
-		}
-
-		log.Println("message recieved:", string(msg))
-		err = conn.WriteMessage(websocket.TextMessage, msg)
-		if err != nil {
-			log.Println("error wrtiting message:", err)
-			break
-		}
-	}
+	client := &Client{hub: h, conn: conn}
+	h.Connect(client)
 }
 
 func main() {
@@ -109,10 +102,12 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		log.Println("aaa")
 		w.Write([]byte("Hello"))
 	})
 
 	mux.HandleFunc("/ws", hub.Serve)
 
+	fmt.Println("Serve...")
 	http.ListenAndServe(":8080", mux)
 }
